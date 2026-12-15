@@ -1,7 +1,7 @@
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { defineSecret, defineString } = require("firebase-functions/params");
 const { initializeApp } = require("firebase-admin/app");
-const { getFirestore } = require("firebase-admin/firestore");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
 initializeApp();
 
@@ -57,15 +57,27 @@ exports.researchPerson = onCall({
   const day = new Date().toISOString().slice(0, 10);
   const usageRef = db.doc("aiUsage/" + day);
 
-  await db.runTransaction(async (tx) => {
-    const snap = await tx.get(usageRef);
-    const count = snap.exists ? Number(snap.data().count || 0) : 0;
-    if (count >= DAILY_LIMIT) {
-      throw new HttpsError("resource-exhausted",
-        "Daily Pink Archive AI limit reached.");
-    }
-    tx.set(usageRef, { count: count + 1, day }, { merge: true });
-  });
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(usageRef);
+      const count = snap.exists ? Number(snap.data().count || 0) : 0;
+      if (count >= DAILY_LIMIT) {
+        throw new HttpsError("resource-exhausted",
+          "Daily Pink Archive AI limit reached.");
+      }
+      tx.set(usageRef, { count: count + 1, day }, { merge: true });
+    });
+  } catch (error) {
+    console.error("Usage counter error:", error);
+    if (error instanceof HttpsError) throw error;
+    throw new HttpsError("internal",
+      "Firestore usage counter failed: " + (error.message || error.code));
+  }
+
+  // Failed AI calls should not use up the daily limit.
+  const refund = () => usageRef.set(
+    { count: FieldValue.increment(-1) }, { merge: true }
+  ).catch(() => {});
 
   const prompt = `
 You are Pink Archive's public-source research assistant.
@@ -114,7 +126,7 @@ Rules:
             { role: "user", content: prompt }
           ],
           temperature: 0.2,
-          max_tokens: 1800
+          max_tokens: 4000
         }),
         signal: AbortSignal.timeout(75000)
       }
@@ -132,12 +144,16 @@ Rules:
         throw new HttpsError("failed-precondition",
           "OpenRouter key is invalid or access is unavailable.");
       }
-      throw new Error("OpenRouter request failed.");
+      const detail = result?.error?.message || JSON.stringify(result).slice(0, 200);
+      throw new HttpsError("internal",
+        "OpenRouter " + response.status + ": " + detail);
     }
 
     const researchText = result?.choices?.[0]?.message?.content;
     if (typeof researchText !== "string" || !researchText.trim()) {
-      throw new Error("Empty AI response.");
+      console.error("Empty content from model:", JSON.stringify(result).slice(0, 500));
+      throw new HttpsError("internal",
+        "Model returned empty text (free model may be busy/reasoning). Try again or set another OPENROUTER_MODEL.");
     }
 
     const sources = urls.map(url => ({
@@ -167,8 +183,11 @@ Rules:
 
   } catch (error) {
     console.error("Research error:", error);
+    await refund();
     if (error instanceof HttpsError) throw error;
-    throw new HttpsError("internal",
-      "AI analysis failed. Check OpenRouter key and function logs.");
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+    throw new HttpsError("internal", timedOut
+      ? "OpenRouter timed out. Free model is slow, try again."
+      : "AI analysis failed: " + (error.message || error.name));
   }
 });
