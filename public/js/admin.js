@@ -20,9 +20,13 @@ $('#out').onclick=()=>A.signOut(auth);
 $$('.tabs button').forEach(b=>b.onclick=()=>{$$('.tabs button').forEach(x=>x.setAttribute('aria-pressed',x===b));['add','images','people','ai','blog','site','data'].forEach(k=>$('#t-'+k)?$('#t-'+k).hidden=k!==b.dataset.t:$('#site').hidden=k!==b.dataset.t);msg('')});
 $('#addBtn').onclick=async()=>{const urls=[...new Set($('#links').value.split(/\s+/).filter(Boolean).map(direct))].filter(u=>/^https:\/\//i.test(u));
  if(!urls.length)return msg('Paste at least one https image link.',1);
- const cats=list($('#cats').value);$('#addBtn').disabled=true;
- try{await Promise.all(urls.map((u,i)=>{const r=F.doc(F.collection(db,'images'));return F.setDoc(r,{id:r.id,url:u,thumb:u,ext:extOf(u),title:nameOf(u)||'Untitled',cats,blocks:[],popular:false,lic:'',added:Date.now()+i})}));
-  $('#links').value='';msg(urls.length+' image(s) added and live now.')}catch(e){msg('Could not save: '+e.message,1)}$('#addBtn').disabled=false};
+ const cats=list($('#cats').value),code=ccFind($('#addCountry').value);
+ if(code===null)return msg('Country not found. Pick a name from the suggestions or leave it empty.',1);
+ if(code&&!cats.length)return msg('Add a category (person name) to set a country.',1);
+ $('#addBtn').disabled=true;
+ try{if(code)await Promise.all(cats.map(n=>F.setDoc(F.doc(db,'people',pid(n)),{name:n,country:code},{mergeFields:['name','country']})));
+  await Promise.all(urls.map((u,i)=>{const r=F.doc(F.collection(db,'images'));return F.setDoc(r,{id:r.id,url:u,thumb:u,ext:extOf(u),title:nameOf(u)||'Untitled',cats,blocks:[],popular:false,lic:'',added:Date.now()+i})}));
+  $('#links').value='';$('#addCountry').value='';msg(urls.length+' image(s) added and live now.')}catch(e){msg('Could not save: '+e.message,1)}$('#addBtn').disabled=false};
 let items=[];
 F.onSnapshot(F.collection(db,'images'),s=>{items=s.docs.map(d=>d.data()).sort((a,b)=>(b.added||0)-(a.added||0));if(!$('#list').contains(document.activeElement))draw();if(!$('#plist').contains(document.activeElement))drawPeople()});
 $('#flt').oninput=draw;
@@ -56,6 +60,7 @@ const CC=(()=>{const d=new Intl.DisplayNames(['en'],{type:'region',fallback:'non
 // Typed country -> code. '' means no flag, null means not recognised.
 const ALIAS={usa:'US',america:'US',uae:'AE'};
 const ccName=c=>(CC.find(x=>x[0]===countryCode(c))||['',''])[1];
+$('#cc-add').append(...CC.map(([c,x])=>el('option',{value:x})));
 function ccFind(t){t=t.trim().toLowerCase();if(!t)return'';const hit=CC.find(([c,n])=>n.toLowerCase()===t);if(hit)return hit[0];
  const c=ALIAS[t]||countryCode(/^[a-z]{2}$/.test(t)?t:'');return CC.some(x=>x[0]===c)?c:null}
 function prow(n){const v0=P[n]||{},L=v0.links||{},note=el('small'),
