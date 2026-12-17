@@ -1,4 +1,5 @@
 import{PROMPT,parsePosts}from'./blogimpot.js';
+import{mountScraper,mountNames}from'./admin-scraper.js';
 const $=s=>document.querySelector(s),$$=s=>document.querySelectorAll(s),cfg=window.FIREBASE_CONFIG;
 const el=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
 if(!cfg||!cfg.projectId){$('#login').hidden=false;$('#lf').hidden=true;$('#lerr').textContent='Add your Firebase keys in firebase-config.js first (see README.md).';throw new Error('no config')}
@@ -17,7 +18,7 @@ const fromBlocks=b=>(b||[]).map(x=>(x.h?'# '+x.h+'\n':'')+(x.html||'').replace(/
 A.onAuthStateChanged(auth,u=>{$('#login').hidden=!!u;$('#panel').hidden=!u;$('#who').textContent=u?u.email:''});
 $('#lf').onsubmit=async e=>{e.preventDefault();$('#lerr').textContent='';try{await A.signInWithEmailAndPassword(auth,$('#em').value.trim(),$('#pw').value)}catch(x){$('#lerr').textContent='Wrong email or password.'}};
 $('#out').onclick=()=>A.signOut(auth);
-$$('.tabs button').forEach(b=>b.onclick=()=>{$$('.tabs button').forEach(x=>x.setAttribute('aria-pressed',x===b));['add','images','people','ai','blog','site','data'].forEach(k=>$('#t-'+k)?$('#t-'+k).hidden=k!==b.dataset.t:$('#site').hidden=k!==b.dataset.t);msg('')});
+$$('.tabs button').forEach(b=>b.onclick=()=>{$$('.tabs button').forEach(x=>x.setAttribute('aria-pressed',x===b));['smart','names','add','images','people','ai','blog','site','data'].forEach(k=>$('#t-'+k)?$('#t-'+k).hidden=k!==b.dataset.t:$('#site').hidden=k!==b.dataset.t);msg('')});
 $('#addBtn').onclick=async()=>{const urls=[...new Set($('#links').value.split(/\s+/).filter(Boolean).map(direct))].filter(u=>/^https:\/\//i.test(u));
  if(!urls.length)return msg('Paste at least one https image link.',1);
  const cats=list($('#cats').value),code=ccFind($('#addCountry').value);
@@ -40,7 +41,7 @@ function row(m){const lab=(s,x)=>el('label',{},s,x),note=el('small');
   try{await Promise.all(m.cats.map(n=>setCover(n,m.id)));note.textContent='Card image fixed. Live now.'}catch(e){note.textContent='Could not save: '+e.message}}});
  const del=el('button',{type:'button',textContent:'Delete',onclick:async()=>{if(!del.dataset.s){del.dataset.s=1;del.textContent='Click again to delete';setTimeout(()=>{delete del.dataset.s;del.textContent='Delete'},3000);return}
   try{await F.deleteDoc(F.doc(db,'images',m.id));del.closest('.arow').remove()}catch(e){note.textContent='Could not delete: '+e.message}}});
- return el('div',{className:'arow'},el('img',{src:m.thumb||m.url,alt:''}),el('div',{},lab('Title',t),lab('Image link',u),lab('Categories (comma separated)',c),lab('License',l),lab('Short description (shown on card)',sh),lab('Custom tag',tg),lab('Tag colour',tc),el('label',{className:'chk'},p,'Show the “Popular” tag'),lab('Description (# starts a heading)',d),el('div',{className:'ab'},save,cov,del,note)))}
+ return el('div',{className:'arow'},el('img',{src:m.thumb||m.url,alt:'',referrerPolicy:'no-referrer'}),el('div',{},lab('Title',t),lab('Image link',u),lab('Categories (comma separated)',c),lab('License',l),lab('Short description (shown on card)',sh),lab('Custom tag',tg),lab('Tag colour',tc),el('label',{className:'chk'},p,'Show the “Popular” tag'),lab('Description (# starts a heading)',d),el('div',{className:'ab'},save,cov,del,note)))}
 F.onSnapshot(F.doc(db,'site','settings'),d=>{const v=d.data()||{};if(!$('#site').contains(document.activeElement))for(const k of['name','footer','lic'])$('#s-'+k).value=v[k]||''});
 $('#site').onsubmit=async e=>{e.preventDefault();try{await F.setDoc(F.doc(db,'site','settings'),{name:$('#s-name').value.trim()||'Pink Archive',footer:$('#s-footer').value.trim(),lic:$('#s-lic').value.trim()},{merge:true});msg('Site text saved. Live now.')}catch(x){msg('Could not save: '+x.message,1)}};
 
@@ -85,7 +86,9 @@ function prow(n){const v0=P[n]||{},L=v0.links||{},note=el('small'),
   for(const[k,u]of ex){const v=u.value.trim();if(v&&!/^https:\/\//i.test(v)){note.textContent=k.toUpperCase()+': the link must start with https://';return}extra[k]=v}
   try{await F.setDoc(F.doc(db,'people',pid(n)),{name:n,links,article:html(),...extra},{mergeFields:['name','links','article',...Object.keys(extra)]});await Promise.all(urls.map((u,i)=>{const r=F.doc(F.collection(db,'images'));return F.setDoc(r,{id:r.id,url:u,thumb:u,ext:extOf(u),title:nameOf(u)||n,cats:[n],short:sd.value.trim(),blocks:[],popular:false,lic:'',added:Date.now()+i})}));
    links2.value='';dirty=false;note.textContent='Saved. '+urls.length+' new image(s). Live now.'}catch(e){note.textContent='Could not save: '+e.message}}});
- return el('div',{className:'prow'},el('h3',{textContent:n}),el('p',{className:'lbl',textContent:'Card image (click a photo to fix it on the gallery card)'}),mine,tagTools(n,note),el('label',{},'Add images (multiple links)',links2),el('label',{},'Short description for these images',sd),el('label',{},'Country (flag)',country),countries,el('p',{className:'lbl',textContent:'Summary (custom fields)'}),sbox,addRow,el('label',{},'Paragraph below summary',stext),el('label',{},'Paragraph (shown at the top of their page)',intro),...ex.map(([k,u])=>el('label',{},(k==='imdb'?'IMDb':'IAFD')+' link (shows an icon beside Summary)',u)),el('p',{className:'lbl',textContent:'Article (shown on their page)'}),bar,ed,el('p',{className:'lbl',textContent:'Social links'}),...ins.map(([k,l,i])=>el('label',{},l,i)),el('div',{className:'ab'},save,note))}
+ const scBox=el('div'),sc=el('details',{className:'pk-det',open:true},el('summary',{textContent:'Scraper & image picker (paste a link, tick photos, Go live)'}),scBox);
+ mountScraper(scBox,SC,{name:n,country:v0.country||'',lockName:true,onDone:()=>{dirty=false;drawPeople()}});
+ return el('div',{className:'prow'},el('h3',{textContent:n}),sc,el('p',{className:'lbl',textContent:'Card image (click a photo to fix it on the gallery card)'}),mine,tagTools(n,note),el('label',{},'Add images (multiple links)',links2),el('label',{},'Short description for these images',sd),el('label',{},'Country (flag)',country),countries,el('p',{className:'lbl',textContent:'Summary (custom fields)'}),sbox,addRow,el('label',{},'Paragraph below summary',stext),el('label',{},'Paragraph (shown at the top of their page)',intro),...ex.map(([k,u])=>el('label',{},(k==='imdb'?'IMDb':'IAFD')+' link (shows an icon beside Summary)',u)),el('p',{className:'lbl',textContent:'Article (shown on their page)'}),bar,ed,el('p',{className:'lbl',textContent:'Social links'}),...ins.map(([k,l,i])=>el('label',{},l,i)),el('div',{className:'ab'},save,note))}
 
 document.execCommand('defaultParagraphSeparator',false,'p');
 const TB=[['B','Bold','bold'],['I','Italic','italic'],['U','Underline','underline'],['Heading','Heading','formatBlock','H2'],['Subheading','Subheading','formatBlock','H3'],['Text','Normal paragraph','formatBlock','P'],['• List','Bullet list','insertUnorderedList'],['1. List','Numbered list','insertOrderedList'],['Quote','Quote','formatBlock','BLOCKQUOTE'],['Link','Add link','link'],['Image','Add image','image'],['Unlink','Remove link','unlink'],['Clear','Clear formatting','removeFormat'],['Undo','Undo','undo'],['Redo','Redo','redo']];
@@ -134,7 +137,7 @@ $('#bpub').onclick=async()=>{const b=$('#bpub'),note=$('#bnote');b.disabled=true
 const setCover=(n,id)=>F.setDoc(F.doc(db,'people',pid(n)),{name:n,cover:id},{merge:true});
 function coverPicker(n,note){const l=items.filter(m=>(m.cats||[]).includes(n)),box=el('div',{className:'thumbs'});
  const chosen=l.some(m=>m.id===(P[n]||{}).cover)?P[n].cover:(l[0]||{}).id;
- l.forEach(m=>{const b=el('button',{type:'button',title:m.title,ariaLabel:'Use as card image: '+m.title,onclick:async()=>{try{await setCover(n,m.id);box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-current',String(x===b)));note.textContent='Card image fixed. Live now.'}catch(e){note.textContent='Could not save: '+e.message}}},el('img',{src:m.thumb||m.url,alt:''}));
+ l.forEach(m=>{const b=el('button',{type:'button',title:m.title,ariaLabel:'Use as card image: '+m.title,onclick:async()=>{try{await setCover(n,m.id);box.querySelectorAll('button').forEach(x=>x.setAttribute('aria-current',String(x===b)));note.textContent='Card image fixed. Live now.'}catch(e){note.textContent='Could not save: '+e.message}}},el('img',{src:m.thumb||m.url,alt:'',referrerPolicy:'no-referrer'}));
   b.setAttribute('aria-current',String(m.id===chosen));box.append(b)});
  return box}
 // Edit or remove the ribbon tag on all of a person's images at once.
@@ -188,5 +191,9 @@ $('#up').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)re
   if(!confirm('Update '+out.length+' image(s)?'+extra))return;
   await commit(out);msg(out.length+' image(s) updated. Live now.')}catch(x){msg('Could not upload: '+x.message,1)}};
 
+// Shared context for the scraper and the names upload (read lazily: items and P are live).
+const SC={F,db,items:()=>items,people:()=>P};
+mountScraper($('#smart-root'),SC,{});mountNames($('#names-root'),SC);
 // Run last: the person page needs CC and TB, which are defined above.
+
 addEventListener('hashchange',route);route()
