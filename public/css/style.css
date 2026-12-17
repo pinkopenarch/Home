@@ -87,3 +87,10 @@ header nav{display:flex;gap:18px;margin-top:8px}header nav a{font-size:17px;font
 #bulk{border:1px solid #444;border-radius:8px;padding:12px 16px;margin-bottom:24px}#bulk summary{cursor:pointer;font-weight:600}#bprev details{margin:8px 0;border-bottom:1px solid #333;padding-bottom:8px}
 
 body{min-height:100vh;display:flex;flex-direction:column}body>main{flex:1}footer .dmca a{margin:4px 8px}.dmca-badge{display:inline-block;background:#fff;color:#2e7d32;font-weight:800;font-size:13px;border-radius:6px;padding:4px 10px}
+
+/* ===== Pagination ===== */
+.pager{display:flex;flex-wrap:wrap;gap:8px 20px;justify-content:center;align-items:center;margin:32px 0 12px;padding:20px 16px;background:var(--card);border:1px solid #333;border-radius:10px;font-size:18px}
+.pager:empty{display:none}
+.pager a{color:var(--pink);text-decoration:none;padding:4px 2px}.pager a:hover{text-decoration:underline}
+.pager b{color:#fff;font-weight:800;padding:4px 2px}.pager .pg-gap{opacity:.7}
+.ph .pic0{width:100%;aspect-ratio:1;display:grid;place-items:center;background:linear-gradient(135deg,#2a2a2a,#161616);color:#8ab4f8;font-size:56px;font-weight:800;letter-spacing:.02em}
