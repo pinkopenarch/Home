@@ -1,9 +1,11 @@
+import{mountDedupe}from'./monitor-dedupe.js';
 const $=s=>document.querySelector(s),cfg=window.FIREBASE_CONFIG;
 const el=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
 if(!cfg||!cfg.projectId){$('#login').hidden=false;$('#lf').hidden=true;$('#lerr').textContent='Add your Firebase keys in firebase-config.js first.';throw new Error('no config')}
 const V='https://www.gstatic.com/firebasejs/10.12.2/';
 const [{initializeApp},A,F]=await Promise.all([import(V+'firebase-app.js'),import(V+'firebase-auth.js'),import(V+'firebase-firestore.js')]);
 const app=initializeApp(cfg),auth=A.getAuth(app),db=F.getFirestore(app);
+mountDedupe($('#dup-root'),{F,db});
 const msg=(t,bad)=>{$('#msg').textContent=t;$('#msg').className=bad?'bad':'ok'};
 const hash=s=>{let h=5381;for(let i=0;i<s.length;i++)h=(h*33^s.charCodeAt(i))>>>0;return h.toString(36)};
 const TYPES={image:'Broken image',link:'Link problem',js:'Script error',promise:'Background error',firebase:'Database error'};
