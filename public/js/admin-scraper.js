@@ -204,6 +204,7 @@ export function mountScraper(box, ctx, opt = {}) {
       el("label", {}, "Reader proxy (browsers cannot read most sites directly)", proxyIn),
       el("small", { className: "hint", textContent: "r.jina.ai is a third-party reader: the page link is sent to it. Use your own proxy if you prefer." })),
     tb, grid, live, msg));
+  if (!opt.lockName) box.append(mountBulk(ctx, () => proxyIn.value.trim()));
 
   /* --- helpers --- */
   const say = (t, cls = "") => { st.textContent = t; st.className = "st " + cls; };
@@ -358,6 +359,184 @@ export function mountScraper(box, ctx, opt = {}) {
 }
 
 /* =====================================================================
+   mountBulk(ctx, getProxy): upload a CSV of page links.
+   For every link: scan the page, take ALL photos (small / broken ones are
+   skipped), make a profile with the name (CSV "name" column, else the name
+   found on the page). If the profile already exists the photos are added to it.
+   ===================================================================== */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const isUrlCell = x => /^https?:\/\//i.test(String(x || "").trim());
+const IMG_EXT = /\.(jpe?g|png|gif|webp|avif)$/i;
+
+function readLinkRows(rows) {
+  const n = x => String(x ?? "").replace(/^'(?=[=+\-@])/, "").trim();
+  if (!rows.length) return [];
+  const head = rows[0].map(x => n(x).toLowerCase());
+  const lc = head.findIndex(x => /^(link|links|url|urls|page|page link|page url|website|source)$/.test(x));
+  const nc = head.findIndex(x => /^(name|names|person|naam|actor|actress|model)$/.test(x));
+  const cc = head.findIndex(x => /^(country|nation|desh)$/.test(x));
+  const header = !rows[0].some(isUrlCell) && (lc >= 0 || nc >= 0 || cc >= 0);
+  const out = [];
+  (header ? rows.slice(1) : rows).forEach(r => {
+    const cells = r.map(n);
+    const link = header && lc >= 0 ? cells[lc] : cells.find(isUrlCell) || "";
+    if (!link) return;
+    let name, country;
+    if (header) { name = nc >= 0 ? cells[nc] : ""; country = cc >= 0 ? cells[cc] : ""; }
+    else { const rest = cells.filter(c => c && !isUrlCell(c)); name = rest[0] || ""; country = rest[1] || ""; }
+    out.push({ link, name: (name || "").replace(/,/g, " ").replace(/\s+/g, " ").trim(), country: country || "" });
+  });
+  return out;
+}
+
+// Load every image in the browser to learn its size; broken or tiny ones are dropped.
+function probe(u) {
+  return new Promise(ok => {
+    const i = new Image(); i.referrerPolicy = "no-referrer";
+    const t = setTimeout(() => { i.src = ""; ok(null); }, 15000);
+    i.onload = () => { clearTimeout(t); ok([i.naturalWidth, i.naturalHeight]); };
+    i.onerror = () => { clearTimeout(t); ok(null); };
+    i.src = u;
+  });
+}
+async function goodImages(urls, minW, minH) {
+  const res = new Array(urls.length); let k = 0;
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    while (k < urls.length) { const i = k++; const d = await probe(urls[i]); res[i] = d && d[0] >= minW && d[1] >= minH; }
+  }));
+  return urls.filter((_, i) => res[i]);
+}
+
+function mountBulk(ctx, getProxy) {
+  const { F, db } = ctx;
+  let rows = [], busy = false, stopped = false;
+  const created = new Map();   // lower name -> {name, country, cover, urls:Set}  (made in this run; snapshot may lag)
+
+  const file = el("input", { type: "file", accept: ".csv,.txt,.tsv,.xlsx,.xls,text/csv,text/plain" });
+  const minW = el("input", { type: "number", value: 150, min: 0 }), minH = el("input", { type: "number", value: 150, min: 0 });
+  const rights = el("input", { type: "checkbox" });
+  const prev = el("div"), msg = el("p", { className: "st", role: "status" });
+  const go = el("button", { className: "go golive", type: "button", textContent: "Start bulk import", hidden: true });
+  const stop = el("button", { type: "button", textContent: "Stop", hidden: true });
+  const sample = el("button", { type: "button", textContent: "Download sample CSV", onclick: () => {
+    const a = el("a", { href: URL.createObjectURL(new Blob(["\uFEFFlink,name,country\r\nhttps://example.com/ananya-sharma-photos,Ananya Sharma,India\r\nhttps://example.com/riya-kapoor,,\r\n"], { type: "text/csv" })), download: "bulk-links-sample.csv" });
+    document.body.append(a); a.click(); a.remove(); } });
+  const say = (t, cls = "") => { msg.textContent = t; msg.className = "st " + cls; };
+
+  const wrap = el("details", { className: "pk-det", open: true },
+    el("summary", { textContent: "Bulk add from CSV (many page links at once)" }),
+    el("p", { className: "hint", textContent: "Upload a CSV with page links (column “link”; optional columns “name” and “country”). For every link all photos are selected automatically (tiny or broken images are skipped). A profile is created with the person's name (from the “name” column, or found on the page). If the profile already exists, the new photos are added to it. Already-added photos are never repeated." }),
+    el("p", {}, sample),
+    el("label", {}, "CSV file (.csv, .txt, .xlsx)", file),
+    el("div", { className: "row" }, el("label", {}, "Min width ", minW), el("label", {}, "Min height ", minH)),
+    prev,
+    el("div", { className: "live" }, el("label", {}, rights, "These images are public and I have the right to show them"), go, stop), msg);
+
+  const cells = [];
+  function show() {
+    cells.length = 0;
+    prev.replaceChildren(el("div", { className: "pk-prev" }, el("table", {},
+      el("tr", {}, el("th", { textContent: "#" }), el("th", { textContent: "Link" }), el("th", { textContent: "Name" }), el("th", { textContent: "Result" })),
+      ...rows.map((r, i) => { const c = el("td", { className: "old", textContent: "Waiting" }); cells.push(c);
+        return el("tr", {}, el("td", { textContent: i + 1 }), el("td", { textContent: r.link.length > 60 ? r.link.slice(0, 57) + "…" : r.link, title: r.link }), el("td", { textContent: r.name || "(auto)" }), c); }))));
+    go.hidden = !rows.length; go.textContent = "Start bulk import (" + rows.length + " link" + (rows.length > 1 ? "s" : "") + ")";
+  }
+  const mark = (i, t, cls) => { cells[i].textContent = t; cells[i].className = cls; };
+
+  file.onchange = async () => {
+    const f = file.files[0]; file.value = ""; if (!f || busy) return;
+    try {
+      let data;
+      if (/\.xlsx?$/i.test(f.name)) { const X = await loadXlsx(), wb = X.read(await f.arrayBuffer(), { type: "array" }); data = X.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, blankrows: false }); }
+      else data = parseDelimited(await f.text());
+      rows = readLinkRows(data).slice(0, 500);
+      if (!rows.length) { show(); return say("No links found. The file needs a “link” column with https:// page links.", "bad"); }
+      show(); say(rows.length + " link(s) read. Tick the box and press Start.", "ok");
+    } catch (e) { say("Could not read the file: " + (e.message || e), "bad"); }
+  };
+
+  async function readPage(href) {
+    const proxy = getProxy(); if (!/^https:\/\//.test(proxy)) throw new Error("Reader proxy must be https (see “More” above)");
+    for (let a = 0; a < 3; a++) {
+      const r = await fetch(proxy + href, { headers: { Accept: "text/plain" } });
+      if (r.status === 429) { await sleep(8000); continue; }
+      if (!r.ok) throw new Error("Could not read the page (" + r.status + ")");
+      return r.text();
+    }
+    throw new Error("Too many requests (429). Try again later.");
+  }
+
+  function findProfile(name) {
+    const low = name.toLowerCase();
+    const c = created.get(low); if (c) return { name: c.name, country: c.country, cover: c.cover, urls: c.urls, hasDoc: true };
+    let canon = name, person = null;
+    for (const p of Object.values(ctx.people())) if (p.name && p.name.toLowerCase() === low) { person = p; canon = p.name; break; }
+    if (!person) for (const m of ctx.items()) { const k = (m.cats || []).find(x => x.toLowerCase() === low); if (k) { canon = k; break; } }
+    const mine = ctx.items().filter(m => (m.cats || []).includes(canon));
+    return { name: canon, country: person?.country || "", cover: person?.cover || "", hasDoc: !!person, urls: new Set(mine.map(m => m.url)) };
+  }
+
+  async function doRow(r) {
+    const orig = direct(r.link); let u;
+    try { u = new URL(orig); } catch (e) { throw new Error("Invalid link"); }
+    if (u.protocol !== "https:") throw new Error("Only https links are allowed");
+    if (isBlocked(u.hostname.replace(/^www\./, ""))) throw new Error("Blocked site type (social / people-search)");
+    const asImage = orig !== r.link.trim() || IMG_EXT.test(u.pathname);
+    let imgs, raw = "", name = r.name;
+    if (asImage) { imgs = [u.href]; name = name || nameOf(u.href); }
+    else { raw = await readPage(u.href); imgs = extractImages(raw, u.href); if (!name) name = guessName(raw, u.href).replace(/,/g, " ").trim(); }
+    if (!name) throw new Error("Name not found: add a “name” column");
+    if (!imgs.length) throw new Error("No images found on the page");
+    const prof = findProfile(name);
+    const todo = await goodImages(imgs.filter(x => !prof.urls.has(x)).slice(0, 450), +minW.value || 0, +minH.value || 0);
+    if (!todo.length) return { name: prof.name, fresh: 0, skipped: true };
+
+    let code = r.country ? ccFind(r.country) : "";
+    if (code === null) code = "";
+    if (!code && !prof.country) {
+      try { code = ccGuess(await wdCountry(prof.name)); } catch (e) { /* offline */ }
+      if (!code && raw) code = countryFromText(raw);
+    }
+    const now = Date.now(), b = F.writeBatch(db), ids = [];
+    todo.forEach((x, i) => {
+      const ref = F.doc(F.collection(db, "images")); ids.push(ref.id);
+      b.set(ref, { id: ref.id, url: x, thumb: x, ext: extOf(x), title: nameOf(x) || prof.name, cats: [prof.name], short: "", blocks: [], popular: false, lic: "", added: now + i });
+    });
+    const person = { name: prof.name };
+    if (code && !prof.country) person.country = code;
+    if (!prof.hasDoc) person.added = now;
+    if (!prof.cover) person.cover = ids[0];
+    b.set(F.doc(db, "people", pid(prof.name)), person, { merge: true });
+    await b.commit();
+    todo.forEach(x => prof.urls.add(x));
+    created.set(prof.name.toLowerCase(), { name: prof.name, country: person.country || prof.country, cover: person.cover || prof.cover, urls: prof.urls });
+    return { name: prof.name, fresh: todo.length, isNew: !prof.hasDoc, skipped: false };
+  }
+
+  go.onclick = async () => {
+    if (busy || !rows.length) return;
+    if (!rights.checked) return say("Tick the box to confirm you may show these images.", "bad");
+    busy = true; stopped = false; go.disabled = true; stop.hidden = false; file.disabled = true;
+    let ok = 0, newP = 0, oldP = 0, photos = 0, fail = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (stopped) { for (let j = i; j < rows.length; j++) mark(j, "Stopped", "old"); break; }
+      say("Working… " + (i + 1) + " of " + rows.length);
+      mark(i, "Working…", "old");
+      try {
+        const res = await doRow(rows[i]);
+        if (res.skipped) mark(i, res.name + ": nothing new to add", "old");
+        else { ok++; photos += res.fresh; res.isNew ? newP++ : oldP++; mark(i, (res.isNew ? "New profile “" : "Added to “") + res.name + "”: " + res.fresh + " photo(s)", "new"); }
+      } catch (e) { fail++; mark(i, "Error: " + (e.message || e), "bad"); }
+      if (i < rows.length - 1 && !stopped) await sleep(2000);   // be gentle with the reader proxy
+    }
+    say("Done. " + photos + " photo(s) published · " + newP + " new profile(s) · " + oldP + " existing profile(s) updated" + (fail ? " · " + fail + " failed" : "") + ".", fail ? "bad" : "ok");
+    busy = false; go.disabled = false; stop.hidden = true; file.disabled = false;
+  };
+  stop.onclick = () => { stopped = true; stop.hidden = true; };
+  return wrap;
+}
+
+/* =====================================================================
    mountNames(box, ctx): upload a sheet with only names (+ optional country)
    ===================================================================== */
 function parseDelimited(text) {
@@ -463,4 +642,4 @@ export function mountNames(box, ctx) {
     } catch (e) { say(done + " published. Stopped: " + (e.message || e), "bad"); }
     pub.disabled = false;
   };
-               }
+                                                                                  }
