@@ -54,7 +54,7 @@ function addCss() {
 .pk-det{border:1px solid #444;border-radius:10px;padding:10px 14px;margin:14px 0}.pk-det>summary{cursor:pointer;font-weight:700}
 .pk-prev{max-height:340px;overflow:auto;border:1px solid #333;border-radius:8px;margin:10px 0}
 .pk-prev table{width:100%;border-collapse:collapse;font-size:14px}.pk-prev td,.pk-prev th{padding:5px 10px;border-bottom:1px solid #2a2a2a;text-align:left}
-.pk-prev .new{color:#7fd99a}.pk-prev .old{opacity:.6}.pk-prev .bad{color:#ff8a8a}
+.pk-prev .run{color:#8ab4f8}.pk-prev .new{color:#7fd99a}.pk-prev .old{opacity:.6}.pk-prev .bad{color:#ff8a8a}
 ` }));
 }
 
@@ -389,35 +389,64 @@ function readLinkRows(rows) {
   return out;
 }
 
-// Load every image in the browser to learn its size; broken or tiny ones are dropped.
+// Load an image in the browser to learn its size; broken or tiny ones are dropped.
 function probe(u) {
   return new Promise(ok => {
     const i = new Image(); i.referrerPolicy = "no-referrer";
-    const t = setTimeout(() => { i.src = ""; ok(null); }, 15000);
+    const t = setTimeout(() => { i.src = ""; ok(null); }, 10000);
     i.onload = () => { clearTimeout(t); ok([i.naturalWidth, i.naturalHeight]); };
     i.onerror = () => { clearTimeout(t); ok(null); };
     i.src = u;
   });
 }
-async function goodImages(urls, minW, minH) {
-  const res = new Array(urls.length); let k = 0;
-  await Promise.all(Array.from({ length: 8 }, async () => {
-    while (k < urls.length) { const i = k++; const d = await probe(urls[i]); res[i] = d && d[0] >= minW && d[1] >= minH; }
-  }));
-  return urls.filter((_, i) => res[i]);
+// Cheap filters that need no download: logos, icons, tracking pixels and "-150x150" thumbnails.
+const JUNK_URL = /(sprite|favicon|logo|icon|avatar|blank|pixel|spacer|1x1|loading|placeholder|badge|banner-ad|emoji)/i;
+function urlTooSmall(u, minW, minH) {
+  const p = u.split("?")[0];
+  if (JUNK_URL.test(p.split("/").pop() || "")) return true;
+  const m = p.match(/[-_](\d{2,4})x(\d{2,4})\.(?:jpe?g|png|webp|gif|avif)$/i);
+  return !!m && (+m[1] < minW || +m[2] < minH);
 }
 
 function mountBulk(ctx, getProxy) {
   const { F, db } = ctx;
-  let rows = [], busy = false, stopped = false;
-  const created = new Map();   // lower name -> {name, country, cover, urls:Set}  (made in this run; snapshot may lag)
+  let rows = [], busy = false, stopped = false, started = false;
+  const created = new Map();      // lower name -> profile made in this run (snapshot may lag)
+  const locks = new Map();        // lower name -> promise chain: two links of one person never write at the same time
+  const withLock = (key, fn) => { const run = (locks.get(key) || Promise.resolve()).then(fn); locks.set(key, run.catch(() => {})); return run; };
 
+  /* --- shared speed helpers: one image-check queue for ALL rows, a cache, and a polite gate for the reader proxy --- */
+  const dims = new Map(); let slots = 24; const waiters = [];
+  const acquire = () => slots > 0 ? (slots--, Promise.resolve()) : new Promise(r => waiters.push(r));
+  const release = () => { const w = waiters.shift(); if (w) w(); else slots++; };
+  async function size(u) {
+    if (dims.has(u)) return dims.get(u);
+    await acquire();
+    try { if (stopped) return null; const d = await probe(u); dims.set(u, d); return d; } finally { release(); }
+  }
+  async function goodImages(urls, minW, minH) {
+    if (!minW && !minH) return urls;
+    const res = await Promise.all(urls.map(async u => { const d = await size(u); return !!d && d[0] >= minW && d[1] >= minH; }));
+    return urls.filter((_, i) => res[i]);
+  }
+  const wdCache = new Map();
+  const countryOf = n => { const k = n.toLowerCase(); if (!wdCache.has(k)) wdCache.set(k, wdCountry(n).catch(() => "")); return wdCache.get(k); };
+  let gate = 0, coolUntil = 0;
+
+  /* --- controls --- */
   const file = el("input", { type: "file", accept: ".csv,.txt,.tsv,.xlsx,.xls,text/csv,text/plain" });
+  const paste = el("textarea", { rows: 3, placeholder: "…or paste links here, one per line. Optional: link, name, country (comma separated)" });
+  const pasteBtn = el("button", { type: "button", textContent: "Read pasted links" });
   const minW = el("input", { type: "number", value: 150, min: 0 }), minH = el("input", { type: "number", value: 150, min: 0 });
+  const maxPer = el("input", { type: "number", value: 300, min: 1, max: 450 });
+  const par = el("select", {}, ...[1, 2, 3, 4, 5, 6].map(n => el("option", { value: n, textContent: n + (n === 3 ? " (recommended)" : ""), selected: n === 3 })));
   const rights = el("input", { type: "checkbox" });
   const prev = el("div"), msg = el("p", { className: "st", role: "status" });
+  const bar = el("progress", { value: 0, max: 1, hidden: true, style: "width:100%" });
   const go = el("button", { className: "go golive", type: "button", textContent: "Start bulk import", hidden: true });
   const stop = el("button", { type: "button", textContent: "Stop", hidden: true });
+  const retry = el("button", { type: "button", textContent: "Retry failed", hidden: true });
+  const report = el("button", { type: "button", textContent: "Download report (CSV)", hidden: true });
   const sample = el("button", { type: "button", textContent: "Download sample CSV", onclick: () => {
     const a = el("a", { href: URL.createObjectURL(new Blob(["\uFEFFlink,name,country\r\nhttps://example.com/ananya-sharma-photos,Ananya Sharma,India\r\nhttps://example.com/riya-kapoor,,\r\n"], { type: "text/csv" })), download: "bulk-links-sample.csv" });
     document.body.append(a); a.click(); a.remove(); } });
@@ -425,45 +454,88 @@ function mountBulk(ctx, getProxy) {
 
   const wrap = el("details", { className: "pk-det", open: true },
     el("summary", { textContent: "Bulk add from CSV (many page links at once)" }),
-    el("p", { className: "hint", textContent: "Upload a CSV with page links (column “link”; optional columns “name” and “country”). For every link all photos are selected automatically (tiny or broken images are skipped). A profile is created with the person's name (from the “name” column, or found on the page). If the profile already exists, the new photos are added to it. Already-added photos are never repeated." }),
+    el("p", { className: "hint", textContent: "Upload a CSV / Excel file (or paste links) with page links: column “link”, optional columns “name” and “country”. Several links are processed at the same time. For every link the good photos are selected automatically (tiny, broken and logo images are skipped). A profile is created with the person's name (from the “name” column, or found on the page). If the profile already exists, new photos are added to it. Already-added photos are never repeated. Drag & drop a file anywhere on this box." }),
     el("p", {}, sample),
     el("label", {}, "CSV file (.csv, .txt, .xlsx)", file),
-    el("div", { className: "row" }, el("label", {}, "Min width ", minW), el("label", {}, "Min height ", minH)),
-    prev,
-    el("div", { className: "live" }, el("label", {}, rights, "These images are public and I have the right to show them"), go, stop), msg);
+    el("label", {}, "Paste links", paste), el("p", {}, pasteBtn),
+    el("div", { className: "row" }, el("label", {}, "Min width ", minW), el("label", {}, "Min height ", minH),
+      el("label", {}, "Max photos per link ", maxPer), el("label", {}, "Links at the same time ", par)),
+    prev, bar,
+    el("div", { className: "live" }, el("label", {}, rights, "These images are public and I have the right to show them"), go, stop, retry, report), msg);
 
+  /* --- rows + preview table --- */
   const cells = [];
+  const checkRow = r => {
+    let u; try { u = new URL(direct(r.link)); } catch (e) { return "Invalid link"; }
+    if (u.protocol !== "https:") return "Only https links are allowed";
+    if (isBlocked(u.hostname.replace(/^www\./, ""))) return "Blocked site type (social / people-search)";
+    return "";
+  };
+  const LABEL = { wait: "Waiting", run: "Working…", ok: "", skip: "", fail: "", stop: "Stopped" };
+  const CLS = { wait: "old", run: "run", ok: "new", skip: "old", fail: "bad", stop: "old" };
+  function mark(i, st, note) {
+    const r = rows[i]; r.st = st; r.note = note || LABEL[st];
+    if (cells[i]) { cells[i].textContent = r.note; cells[i].className = CLS[st]; }
+  }
+  const count = st => rows.filter(r => r.st === st).length;
+  function buttons() {
+    const w = count("wait") + count("stop"), f = count("fail");
+    go.hidden = !w || busy; go.textContent = (started ? "Continue (" : "Start bulk import (") + w + " link" + (w === 1 ? "" : "s") + ")";
+    retry.hidden = !f || busy; retry.textContent = "Retry failed (" + f + ")";
+    report.hidden = !rows.length;
+  }
   function show() {
     cells.length = 0;
     prev.replaceChildren(el("div", { className: "pk-prev" }, el("table", {},
       el("tr", {}, el("th", { textContent: "#" }), el("th", { textContent: "Link" }), el("th", { textContent: "Name" }), el("th", { textContent: "Result" })),
-      ...rows.map((r, i) => { const c = el("td", { className: "old", textContent: "Waiting" }); cells.push(c);
+      ...rows.map((r, i) => { const c = el("td", { className: CLS[r.st], textContent: r.note }); cells.push(c);
         return el("tr", {}, el("td", { textContent: i + 1 }), el("td", { textContent: r.link.length > 60 ? r.link.slice(0, 57) + "…" : r.link, title: r.link }), el("td", { textContent: r.name || "(auto)" }), c); }))));
-    go.hidden = !rows.length; go.textContent = "Start bulk import (" + rows.length + " link" + (rows.length > 1 ? "s" : "") + ")";
+    bar.hidden = true; buttons();
   }
-  const mark = (i, t, cls) => { cells[i].textContent = t; cells[i].className = cls; };
+  function setRows(list, from) {
+    const seen = new Set(); let dup = 0; rows = []; started = false;
+    for (const r of list) {
+      const k = direct(r.link).toLowerCase() + "|" + r.name.toLowerCase();
+      if (seen.has(k)) { dup++; continue; } seen.add(k);
+      if (rows.length >= 1000) break;
+      const e = checkRow(r);
+      rows.push({ ...r, st: e ? "fail" : "wait", note: e || "Waiting" });
+    }
+    show();
+    if (!rows.length) return say("No links found. The file needs a “link” column with https:// page links.", "bad");
+    const bad = count("fail");
+    say(rows.length + " link(s) read from " + from + (dup ? " · " + dup + " duplicate(s) removed" : "") + (bad ? " · " + bad + " invalid/blocked" : "") + ". Tick the box and press Start.", "ok");
+  }
 
-  file.onchange = async () => {
-    const f = file.files[0]; file.value = ""; if (!f || busy) return;
+  async function readFile(f) {
+    if (!f || busy) return;
     try {
       let data;
       if (/\.xlsx?$/i.test(f.name)) { const X = await loadXlsx(), wb = X.read(await f.arrayBuffer(), { type: "array" }); data = X.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, blankrows: false }); }
       else data = parseDelimited(await f.text());
-      rows = readLinkRows(data).slice(0, 500);
-      if (!rows.length) { show(); return say("No links found. The file needs a “link” column with https:// page links.", "bad"); }
-      show(); say(rows.length + " link(s) read. Tick the box and press Start.", "ok");
+      setRows(readLinkRows(data), f.name);
     } catch (e) { say("Could not read the file: " + (e.message || e), "bad"); }
-  };
+  }
+  file.onchange = () => { const f = file.files[0]; file.value = ""; readFile(f); };
+  pasteBtn.onclick = () => { if (busy) return; setRows(readLinkRows(parseDelimited(paste.value)), "pasted text"); };
+  wrap.addEventListener("dragover", e => e.preventDefault());
+  wrap.addEventListener("drop", e => { const f = e.dataTransfer?.files?.[0]; if (!f) return; e.preventDefault(); e.stopPropagation(); readFile(f); });
 
+  /* --- reading a page: global gate + shared cool-down on 429 --- */
   async function readPage(href) {
     const proxy = getProxy(); if (!/^https:\/\//.test(proxy)) throw new Error("Reader proxy must be https (see “More” above)");
-    for (let a = 0; a < 3; a++) {
-      const r = await fetch(proxy + href, { headers: { Accept: "text/plain" } });
-      if (r.status === 429) { await sleep(8000); continue; }
+    for (let a = 0; a < 4; a++) {
+      const now = Date.now(), at = Math.max(now, gate, coolUntil); gate = at + 900;
+      if (at > now) await sleep(at - now);
+      let r;
+      try { r = await fetch(proxy + href, { headers: { Accept: "text/plain" } }); }
+      catch (e) { if (a === 3) throw new Error("Network error while reading the page"); await sleep(1500 * (a + 1)); continue; }
+      if (r.status === 429) { coolUntil = Date.now() + ((+r.headers.get("retry-after") || 0) * 1000 || 6000 * (a + 1)); continue; }
+      if (r.status >= 500 && a < 3) { await sleep(1500 * (a + 1)); continue; }
       if (!r.ok) throw new Error("Could not read the page (" + r.status + ")");
       return r.text();
     }
-    throw new Error("Too many requests (429). Try again later.");
+    throw new Error("Too many requests (429). Use “Retry failed” in a minute.");
   }
 
   function findProfile(name) {
@@ -477,62 +549,92 @@ function mountBulk(ctx, getProxy) {
   }
 
   async function doRow(r) {
-    const orig = direct(r.link); let u;
-    try { u = new URL(orig); } catch (e) { throw new Error("Invalid link"); }
-    if (u.protocol !== "https:") throw new Error("Only https links are allowed");
-    if (isBlocked(u.hostname.replace(/^www\./, ""))) throw new Error("Blocked site type (social / people-search)");
+    const err = checkRow(r); if (err) throw new Error(err);
+    const orig = direct(r.link), u = new URL(orig);
     const asImage = orig !== r.link.trim() || IMG_EXT.test(u.pathname);
     let imgs, raw = "", name = r.name;
     if (asImage) { imgs = [u.href]; name = name || nameOf(u.href); }
     else { raw = await readPage(u.href); imgs = extractImages(raw, u.href); if (!name) name = guessName(raw, u.href).replace(/,/g, " ").trim(); }
     if (!name) throw new Error("Name not found: add a “name” column");
     if (!imgs.length) throw new Error("No images found on the page");
-    const prof = findProfile(name);
-    const todo = await goodImages(imgs.filter(x => !prof.urls.has(x)).slice(0, 450), +minW.value || 0, +minH.value || 0);
-    if (!todo.length) return { name: prof.name, fresh: 0, skipped: true };
+    const mw = +minW.value || 0, mh = +minH.value || 0, max = Math.min(450, Math.max(1, +maxPer.value || 300));
 
-    let code = r.country ? ccFind(r.country) : "";
-    if (code === null) code = "";
-    if (!code && !prof.country) {
-      try { code = ccGuess(await wdCountry(prof.name)); } catch (e) { /* offline */ }
-      if (!code && raw) code = countryFromText(raw);
-    }
-    const now = Date.now(), b = F.writeBatch(db), ids = [];
-    todo.forEach((x, i) => {
-      const ref = F.doc(F.collection(db, "images")); ids.push(ref.id);
-      b.set(ref, { id: ref.id, url: x, thumb: x, ext: extOf(x), title: nameOf(x) || prof.name, cats: [prof.name], short: "", blocks: [], popular: false, lic: "", added: now + i });
+    const prof0 = findProfile(name);
+    const cand = [...new Set(imgs)].filter(x => !prof0.urls.has(x) && (asImage || !urlTooSmall(x, mw, mh))).slice(0, Math.ceil(max * 1.5));
+    if (!cand.length) return { name: prof0.name, fresh: 0, skipped: true };
+
+    // country lookup and image checks run at the same time
+    let code = r.country ? ccFind(r.country) : ""; if (code === null) code = "";
+    const guess = !code && !prof0.country
+      ? countryOf(prof0.name).then(l => ccGuess(l) || (raw ? countryFromText(raw) : ""))
+      : Promise.resolve("");
+    const [good, guessed] = await Promise.all([goodImages(cand, mw, mh), guess]);
+    if (!code) code = guessed || "";
+
+    return withLock(prof0.name.toLowerCase(), async () => {
+      const prof = findProfile(name);                       // fresh: another link of this person may have just finished
+      const todo = good.filter(x => !prof.urls.has(x)).slice(0, max);
+      if (!todo.length) return { name: prof.name, fresh: 0, skipped: true };
+      const now = Date.now(), b = F.writeBatch(db), ids = [];
+      todo.forEach((x, i) => {
+        const ref = F.doc(F.collection(db, "images")); ids.push(ref.id);
+        b.set(ref, { id: ref.id, url: x, thumb: x, ext: extOf(x), title: nameOf(x) || prof.name, cats: [prof.name], short: "", blocks: [], popular: false, lic: "", added: now + i });
+      });
+      const person = { name: prof.name };
+      if (code && !prof.country) person.country = code;
+      if (!prof.hasDoc) person.added = now;
+      if (!prof.cover) person.cover = ids[0];
+      b.set(F.doc(db, "people", pid(prof.name)), person, { merge: true });
+      await b.commit();
+      todo.forEach(x => prof.urls.add(x));
+      created.set(prof.name.toLowerCase(), { name: prof.name, country: person.country || prof.country, cover: person.cover || prof.cover, urls: prof.urls });
+      return { name: prof.name, fresh: todo.length, isNew: !prof.hasDoc, skipped: false };
     });
-    const person = { name: prof.name };
-    if (code && !prof.country) person.country = code;
-    if (!prof.hasDoc) person.added = now;
-    if (!prof.cover) person.cover = ids[0];
-    b.set(F.doc(db, "people", pid(prof.name)), person, { merge: true });
-    await b.commit();
-    todo.forEach(x => prof.urls.add(x));
-    created.set(prof.name.toLowerCase(), { name: prof.name, country: person.country || prof.country, cover: person.cover || prof.cover, urls: prof.urls });
-    return { name: prof.name, fresh: todo.length, isNew: !prof.hasDoc, skipped: false };
   }
 
-  go.onclick = async () => {
-    if (busy || !rows.length) return;
+  /* --- run: a small pool of workers --- */
+  const tot = { photos: 0, newP: 0, oldP: 0 };
+  async function run(idxs) {
+    if (busy || !idxs.length) return;
     if (!rights.checked) return say("Tick the box to confirm you may show these images.", "bad");
-    busy = true; stopped = false; go.disabled = true; stop.hidden = false; file.disabled = true;
-    let ok = 0, newP = 0, oldP = 0, photos = 0, fail = 0;
-    for (let i = 0; i < rows.length; i++) {
-      if (stopped) { for (let j = i; j < rows.length; j++) mark(j, "Stopped", "old"); break; }
-      say("Working… " + (i + 1) + " of " + rows.length);
-      mark(i, "Working…", "old");
-      try {
-        const res = await doRow(rows[i]);
-        if (res.skipped) mark(i, res.name + ": nothing new to add", "old");
-        else { ok++; photos += res.fresh; res.isNew ? newP++ : oldP++; mark(i, (res.isNew ? "New profile “" : "Added to “") + res.name + "”: " + res.fresh + " photo(s)", "new"); }
-      } catch (e) { fail++; mark(i, "Error: " + (e.message || e), "bad"); }
-      if (i < rows.length - 1 && !stopped) await sleep(2000);   // be gentle with the reader proxy
-    }
-    say("Done. " + photos + " photo(s) published · " + newP + " new profile(s) · " + oldP + " existing profile(s) updated" + (fail ? " · " + fail + " failed" : "") + ".", fail ? "bad" : "ok");
-    busy = false; go.disabled = false; stop.hidden = true; file.disabled = false;
+    busy = true; stopped = false; started = true; file.disabled = true; pasteBtn.disabled = true; stop.hidden = false; buttons();
+    bar.hidden = false; bar.max = idxs.length; bar.value = 0;
+    let next = 0, done = 0; const t0 = Date.now();
+    const status = () => {
+      const left = idxs.length - done, eta = done ? Math.round((Date.now() - t0) / done * left / 1000) : 0;
+      say((stopped ? "Stopping… " : "Working… ") + done + " of " + idxs.length + " done" + (done && left ? " · about " + (eta >= 60 ? Math.ceil(eta / 60) + " min" : eta + " sec") + " left" : "") + " · " + tot.photos + " photo(s) published");
+    };
+    const worker = async () => {
+      while (!stopped && next < idxs.length) {
+        const i = idxs[next++]; mark(i, "run");
+        try {
+          const res = await doRow(rows[i]);
+          if (res.skipped) mark(i, "skip", res.name + ": nothing new to add");
+          else { tot.photos += res.fresh; res.isNew ? tot.newP++ : tot.oldP++; mark(i, "ok", (res.isNew ? "New profile “" : "Added to “") + res.name + "”: " + res.fresh + " photo(s)"); }
+        } catch (e) { mark(i, "fail", "Error: " + (e.message || e)); }
+        done++; bar.value = done; status();
+      }
+    };
+    const n = Math.min(+par.value || 1, idxs.length);
+    await Promise.all(Array.from({ length: n }, (_, w) => sleep(w * 700).then(worker)));
+    idxs.forEach(i => { if (rows[i].st === "run") mark(i, "stop"); });
+    const fail = count("fail");
+    say((stopped ? "Stopped. " : "Done. ") + tot.photos + " photo(s) published · " + tot.newP + " new profile(s) · " + tot.oldP + " existing profile(s) updated" + (fail ? " · " + fail + " failed (see “Retry failed”)" : "") + ".", fail ? "bad" : "ok");
+    busy = false; file.disabled = false; pasteBtn.disabled = false; stop.hidden = true; buttons();
+  }
+  go.onclick = () => run(rows.map((r, i) => (r.st === "wait" || r.st === "stop") ? i : -1).filter(i => i >= 0));
+  retry.onclick = () => {
+    const idx = rows.map((r, i) => r.st === "fail" ? i : -1).filter(i => i >= 0);
+    idx.forEach(i => { const e = checkRow(rows[i]); if (e) mark(i, "fail", e); else mark(i, "wait"); });
+    run(idx.filter(i => rows[i].st === "wait"));
   };
   stop.onclick = () => { stopped = true; stop.hidden = true; };
+  report.onclick = () => {
+    const q = v => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+    const csv = "\uFEFFlink,name,country,status,note\r\n" + rows.map(r => [r.link, r.name, r.country, r.st, r.note].map(q).join(",")).join("\r\n");
+    const a = el("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" })), download: "bulk-report-" + new Date().toLocaleDateString("en-CA") + ".csv" });
+    document.body.append(a); a.click(); a.remove();
+  };
   return wrap;
 }
 
@@ -642,4 +744,4 @@ export function mountNames(box, ctx) {
     } catch (e) { say(done + " published. Stopped: " + (e.message || e), "bad"); }
     pub.disabled = false;
   };
-                                                                                  }
+    }
