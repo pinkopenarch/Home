@@ -71,9 +71,16 @@ function card({key,person,imgs}){const m=imgs.find(x=>x.id===(P[person]||{}).cov
   el('div',{className:'inf'},el('div',{},el('b',{textContent:name,title:name}),short?el('div',{className:'d',textContent:short}):''),f?el('button',{className:'open',type:'button',ariaLabel:'Open page of '+person},f):''));
  return box}
 function intro(c){const t=noSample((P[c]||{}).intro);return t?[el('p',{className:'intro',textContent:t})]:[]}
-function drawHome(){const q=$('#q').value.toLowerCase(),all=[...new Set([...I.flatMap(m=>m.cats||[]),...Object.values(P).map(p=>p.name).filter(Boolean)])].sort();
- $('#catbar').replaceChildren(el('h3',{textContent:'Categories'}),el('a',{className:'all',href:'#all',textContent:'All'}),...all.map(c=>el('button',{className:'cat',type:'button',textContent:c,onclick:()=>{location.hash=catTarget(c)}})));
- const list=groups().filter(g=>(g.person||'').toLowerCase().includes(q)||g.imgs.some(m=>(m.title+' '+(m.short||'')+' '+(m.tag||'')+' '+(g.person||'')).toLowerCase().includes(q))),
+/* sidebar = countries only (no person names). Clicking a country shows only people of that country. */
+let CF='';const RN=new Intl.DisplayNames(['en'],{type:'region'});
+const cc=p=>countryCode((P[p]||{}).country);
+function setCF(k){CF=k;if(location.hash.slice(1)&&location.hash!=='#all')location.hash='all';else{pg=1;drawHome()}}
+function drawHome(){const q=$('#q').value.toLowerCase(),
+ cs=[...new Set(Object.keys(P).map(cc).filter(Boolean))].map(k=>[k,RN.of(k)||k]).sort((a,b)=>a[1].localeCompare(b[1]));
+ if(CF&&!cs.some(x=>x[0]===CF))CF='';
+ $('#catbar').setAttribute('aria-label','Countries');
+ $('#catbar').replaceChildren(el('h3',{textContent:'Countries'}),el('button',{className:'cat all',type:'button',textContent:'All',ariaPressed:String(!CF),onclick:()=>setCF('')}),...cs.map(([k,n])=>el('button',{className:'cat',type:'button',textContent:n,ariaPressed:String(CF===k),onclick:()=>setCF(CF===k?'':k)})));
+ const list=groups().filter(g=>(!CF||(g.person&&cc(g.person)===CF))&&((g.person||'').toLowerCase().includes(q)||g.imgs.some(m=>(m.title+' '+(m.short||'')+' '+(m.tag||'')+' '+(g.person||'')).toLowerCase().includes(q)))),
   pages=Math.max(1,Math.ceil(list.length/PER));if(pg>pages)pg=pages;
  $('#grid').replaceChildren(...list.slice((pg-1)*PER,pg*PER).map(card));$('#pager').replaceChildren(...buildPager(pg,pages,'all'));
  $('#empty').textContent=list.length?'':loaded?'No images yet.':'Loading images…'}
